@@ -12,19 +12,15 @@ env:
   ALIYUN_REGISTRY_PASSWORD: "${{ secrets.ALIYUN_REGISTRY_PASSWORD }}"
 
 jobs:
-
   build:
-    name: Pull
+    name: Copy Images
     runs-on: ubuntu-latest
     steps:
     - name: Before freeing up disk space
       run: |
         echo "Before freeing up disk space"
-        echo "=============================================================================="
         df -hT
-        echo "=============================================================================="
 
-    # 增加可用磁盘空间
     - name: Maximize build space
       uses: easimon/maximize-build-space@master
       with:
@@ -32,72 +28,47 @@ jobs:
         swap-size-mb: 128
         remove-dotnet: 'true'
         remove-haskell: 'true'
-        # 如果空间还是不够用，可以把以下开启，清理出更多空间
-        # remove-android: 'true'
-        # remove-codeql: 'true'
         build-mount-path: '/var/lib/docker/'
 
     - name: Restart docker
       run: sudo service docker restart
 
     - name: Free up disk space complete
-      run: |
-        echo "Free up disk space complete"
-        echo "=============================================================================="
-        df -hT
-        echo "=============================================================================="
+      run: df -hT
 
     - name: Checkout Code
       uses: actions/checkout@v4
 
-    # skopeo 不需要 Docker 守护进程，但保留安装步骤以便后续使用
-    - name: Install skopeo
+    - name: Install regctl
       run: |
-        sudo apt-get update
-        sudo apt-get install -y skopeo
+        # 安装 regctl (regclient)
+        curl -L https://github.com/regclient/regclient/releases/latest/download/regctl-linux-amd64 -o /usr/local/bin/regctl
+        chmod +x /usr/local/bin/regctl
+        regctl version
 
-    - name: Copy images to Aliyun
+    - name: Copy images to Aliyun (regctl)
       run: |
-        # skopeo 登录阿里云仓库（凭据文件方式）
-        mkdir -p $HOME/.config/containers
-        cat > $HOME/.config/containers/auth.json <<EOF
-        {
-          "auths": {
-            "$ALIYUN_REGISTRY": {
-              "auth": "$(printf '%s:%s' "$ALIYUN_REGISTRY_USER" "$ALIYUN_REGISTRY_PASSWORD" | base64 -w0)"
-            }
-          }
-        }
-        EOF
+        # 登录阿里云 Registry
+        echo "$ALIYUN_REGISTRY_PASSWORD" | regctl registry login "$ALIYUN_REGISTRY" \
+          --user "$ALIYUN_REGISTRY_USER" --pass-stdin
 
         # ---------- 第一遍：数据预处理，判断镜像是否重名 ----------
         declare -A duplicate_images
         declare -A temp_map
         while IFS= read -r line || [ -n "$line" ]; do
-            # 忽略空行与注释
             [[ -z "$line" ]] && continue
-            if echo "$line" | grep -q '^\s*#'; then
-                continue
-            fi
+            if echo "$line" | grep -q '^\s*#'; then continue; fi
 
-            # 获取镜像的完整名称，例如kasmweb/nginx:1.25.3
             image=$(echo "$line" | awk '{print $NF}')
             image="${image%%@*}"
-            echo "image $image"
-
+            
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
-            echo "image_name_tag $image_name_tag"
-
             name_space=$(echo "$image" | awk -F'/' '{if (NF==3) print $2; else if (NF==2) print $1; else print ""}')
-            echo "name_space: $name_space"
             name_space="${name_space}_"
-
             image_name=$(echo "$image_name_tag" | awk -F':' '{print $1}')
-            echo "image_name: $image_name"
 
             if [[ -n "${temp_map[$image_name]}" ]]; then
                  if [[ "${temp_map[$image_name]}" != $name_space  ]]; then
-                    echo "duplicate image name: $image_name"
                     duplicate_images[$image_name]="true"
                  fi
             else
@@ -105,23 +76,17 @@ jobs:
             fi
         done < images.txt
 
-        # ---------- 第二遍：skopeo copy 搬运镜像 ----------
+        # ---------- 第二遍：复制镜像 ----------
         while IFS= read -r line || [ -n "$line" ]; do
             [[ -z "$line" ]] && continue
-            if echo "$line" | grep -q '^\s*#'; then
-                continue
-            fi
-
-            echo "skopeo copy source: $line"
+            if echo "$line" | grep -q '^\s*#'; then continue; fi
 
             platform=$(echo "$line" | awk -F'--platform[ =]' '{if (NF>1) print $2}' | awk '{print $1}')
-            echo "platform is $platform"
             if [ -z "$platform" ]; then
                 platform_prefix=""
             else
                 platform_prefix="${platform//\//_}_"
             fi
-            echo "platform_prefix is $platform_prefix"
 
             image=$(echo "$line" | awk '{print $NF}')
             image_name_tag=$(echo "$image" | awk -F'/' '{print $NF}')
@@ -137,16 +102,30 @@ jobs:
 
             image_name_tag="${image_name_tag%%@*}"
             new_image="$ALIYUN_REGISTRY/$ALIYUN_NAME_SPACE/$platform_prefix$name_space_prefix$image_name_tag"
-            echo "skopeo copy docker://$image docker://$new_image"
-            skopeo copy --all --retry-times 3 "docker://$image" "docker://$new_image"
+            
+            echo "=========================================="
+            echo "Processing: $image"
+            echo "Target:     $new_image"
+            echo "=========================================="
 
-            echo "开始清理磁盘空间"
-            echo "=============================================================================="
-            df -hT
-            echo "=============================================================================="
-            # skopeo copy 不会在本地留下镜像，无需 docker rmi 清理
-            echo "磁盘空间清理完毕（skopeo 不落盘，无需清理本地镜像）"
-            echo "=============================================================================="
-            df -hT
-            echo "=============================================================================="
+            # 1. 先把源镜像的每个平台 manifest 拉取到目标仓库（作为散件）
+            #    这一步不会创建顶层 index，只传输各架构的 manifest 和 blobs
+            regctl image copy "$image" "$new_image" --digest-tags || {
+                echo "直接复制失败，尝试逐平台复制..."
+                # 如果直接 copy 因为 attestation 失败，尝试只复制常见运行平台
+                for arch in amd64 arm64; do
+                    regctl image copy "$image" "$new_image" --platform "linux/$arch" || true
+                done
+            }
+
+            # 2. 用 regctl index create 重建一个干净的索引，只包含运行架构
+            #    这一步会创建新的顶层 manifest list，不包含任何 attestation
+            regctl index create "$new_image" \
+                --ref "$new_image" --platform linux/amd64 \
+                --ref "$new_image" --platform linux/arm64 || true
+
+            # 验证最终镜像
+            echo "最终镜像信息："
+            regctl manifest get "$new_image" --format '{{jsonPretty .}}' 2>/dev/null || echo "（无法获取 manifest，请检查仓库）"
+
         done < images.txt
