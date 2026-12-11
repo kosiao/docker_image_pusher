@@ -1,1 +1,1 @@
-docker.io/gitea/runner:5-dind
+docker.io/gitea/runner:5-dind-rootless
