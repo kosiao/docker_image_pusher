@@ -1,3 +1,1 @@
-postgres:13-alpine
-
-mattermost/mattermost-team-edition:latest
+docker.io/gitea/runner:5-dind
